@@ -22,6 +22,11 @@
   #connDot.ok { background:var(--acc); } #connDot.err { background:#ff5d5d; }
   #map { height:52vh; min-height:320px; width:100%; }
   .bar { padding:10px 14px; background:var(--card); border-bottom:1px solid #223129; }
+  .tripsum { padding:10px 14px; background:var(--card); border-bottom:1px solid #223129; }
+  .tripsum-title { font-weight:700; font-size:.85em; opacity:.75; margin-bottom:6px; }
+  .tripsum-grid { display:grid; grid-template-columns:1fr 1fr; gap:6px 18px; }
+  .tripsum-grid span { display:block; font-size:.78em; opacity:.7; }
+  .tripsum-grid b { font-size:1.02em; }
   #statusLine { font-size:1.05rem; font-weight:700; }
   #subLine { color:var(--mut); font-size:.85rem; margin-top:2px; }
   .prog { height:8px; background:#223129; border-radius:99px; margin-top:8px; overflow:hidden; }
@@ -90,7 +95,7 @@
 </head>
 <body>
 <header>
-  <h1>&#x1F68C; Bus Follower <span id="ver" style="font-size:0.6em;opacity:0.7;font-weight:normal;">v6.49</span></h1>
+  <h1>&#x1F68C; Bus Follower <span id="ver" style="font-size:0.6em;opacity:0.7;font-weight:normal;">v6.50</span></h1>
   <div class="seg">
     <button id="btnAM" class="on">AM</button>
     <button id="btnPM">PM</button>
@@ -119,6 +124,16 @@
   <div id="statusLine">No bus updates yet</div>
   <div id="subLine">Connect to the follower channel below to start tracking.</div>
   <div class="prog"><div id="progFill"></div></div>
+</div>
+
+<div class="tripsum" id="tripSummary" style="display:none">
+  <div class="tripsum-title">Trip summary</div>
+  <div class="tripsum-grid">
+    <div><span>Duration</span><b id="tsDuration">—</b></div>
+    <div><span>Distance</span><b id="tsDistance">—</b></div>
+    <div><span>Avg speed</span><b id="tsSpeed">—</b></div>
+    <div><span>Minutes behind</span><b id="tsDelay">—</b></div>
+  </div>
 </div>
 
 <section>
@@ -785,6 +800,7 @@ function renderRoute() {
   }
   renderStatus();
   try { renderHero(); } catch (e) {}
+  try { renderTripSummary(); } catch (e) {}
   try { renderBroadcast(); } catch (e) {}
 }
 
@@ -1507,6 +1523,111 @@ if (showTestsEl) {
     } catch (e) {}
   });
 }
+
+/* ===== Trip Summary (v6.50) =====
+   Records written by the phones at ride end live at
+   <parent>/trips/<tag>/<yyyy-mm-dd>/<rideId> = {app, route, startTs, endTs,
+   distM, delaySec, alertsOn, endReason}. One SSE subscription on the trips
+   node fills them in live (a record arriving is itself a closing signal);
+   any viewed day also gets a one-shot fetch. The block renders the record
+   verbatim with the pinned formats — identical to the phone card.
+   Selection (audited plan P9): Show tests off -> the alertsOn=true record
+   for the half; on -> the last closed segment's record. History shows the
+   block only when a record exists; the live view also shows it (dashes)
+   once the displayed trip has closed with no record — the failed-write
+   edge. delaySec null renders a dash, never fmtDelayWord's null case. */
+var tripRecs = {};
+var tripFetched = {};
+function tripParent() { return FB_PATH.split('/').slice(0, -1).join('/'); }
+function tripDay(tag, date) { return tripRecs[tag + '|' + date] || null; }
+function tripApplyPath(path, data) {
+  var seg = (path || '/').split('/').filter(function (s) { return s.length; });
+  if (!seg.length) {
+    tripRecs = {};
+    if (data) Object.keys(data).forEach(function (tag) {
+      Object.keys(data[tag] || {}).forEach(function (date) { tripRecs[tag + '|' + date] = data[tag][date] || {}; });
+    });
+    return;
+  }
+  if (seg.length === 1) {
+    var t1 = seg[0];
+    Object.keys(tripRecs).forEach(function (k) { if (k.indexOf(t1 + '|') === 0) delete tripRecs[k]; });
+    if (data) Object.keys(data).forEach(function (date) { tripRecs[t1 + '|' + date] = data[date] || {}; });
+    return;
+  }
+  if (seg.length === 2) { tripRecs[seg[0] + '|' + seg[1]] = data || {}; return; }
+  var day = tripDay(seg[0], seg[1]);
+  if (!day) { day = {}; tripRecs[seg[0] + '|' + seg[1]] = day; }
+  if (data === null || data === undefined) delete day[seg[2]]; else day[seg[2]] = data;
+}
+var tripSrc = null;
+function tripSubscribe() {
+  if (!FB_BASE || !FB_PATH || tripSrc) return;
+  try {
+    tripSrc = new EventSource(FB_BASE + '/' + tripParent() + '/trips.json');
+    var onEv = function (e) {
+      try { var d = JSON.parse(e.data); tripApplyPath(d.path, d.data); try { renderTripSummary(); } catch (err) {} } catch (err) {}
+    };
+    tripSrc.addEventListener('put', onEv);
+    tripSrc.addEventListener('patch', onEv);
+  } catch (e) { tripSrc = null; }
+}
+function tripFetchDay(tag, date) {
+  var k = tag + '|' + date;
+  if (tripFetched[k]) return;
+  tripFetched[k] = true;
+  fetchWithTimeout(FB_BASE + '/' + tripParent() + '/trips/' + tag + '/' + date + '.json', 8000)
+    .then(function (r) { return r && r.ok ? r.json() : null; })
+    .then(function (data) { tripRecs[k] = data || {}; try { renderTripSummary(); } catch (e) {} })
+    .catch(function () { delete tripFetched[k]; });
+}
+function pickTripRecord(tag, date) {
+  var day = tripDay(tag, date);
+  if (!day) return null;
+  var list = Object.keys(day).map(function (k) { return day[k]; }).filter(function (r) { return r && r.route === route; });
+  if (!showTests) list = list.filter(function (r) { return r.alertsOn; });
+  if (!list.length) return null;
+  list.sort(function (a, b) { return (a.endTs || 0) - (b.endTs || 0); });
+  return list[list.length - 1];
+}
+function fmtTripDuration(ms) {
+  var mins = Math.round(ms / 60000);
+  if (mins >= 60) { var h = Math.floor(mins / 60); var r = mins % 60; return h + ' h ' + (r < 10 ? '0' : '') + r + ' min'; }
+  return mins + ' min';
+}
+function renderTripSummary() {
+  var el = document.getElementById('tripSummary');
+  if (!el) return;
+  var date = viewDate || torontoDateKey(new Date());
+  var dev = '', rec = null, closed = false;
+  if (!allDevsSelected()) {
+    var hs = heroState();
+    dev = hs.dev || '';
+    if (dev) {
+      if (!tripDay(dev, date)) tripFetchDay(dev, date);
+      rec = pickTripRecord(dev, date);
+      var ds = devDisplayState(route, dev);
+      closed = !!(ds && (ds.done || ds.complete));
+    }
+  } else {
+    var bestEnd = -1;
+    (knownDevices() || []).forEach(function (d) {
+      if (!tripDay(d, date)) tripFetchDay(d, date);
+      var r = pickTripRecord(d, date);
+      if (r && (r.endTs || 0) > bestEnd) { bestEnd = r.endTs || 0; rec = r; dev = d; }
+      var dd = devDisplayState(route, d);
+      if (dd && (dd.done || dd.complete)) closed = true;
+    });
+  }
+  if (!rec && !(closed && !viewDate)) { el.style.display = 'none'; return; }
+  var dur = rec ? (rec.endTs - rec.startTs) : 0;
+  document.getElementById('tsDuration').textContent = rec ? fmtTripDuration(dur) : '—';
+  document.getElementById('tsDistance').textContent = (rec && rec.distM !== null && rec.distM !== undefined) ? (rec.distM / 1000).toFixed(1) + ' km' : '—';
+  document.getElementById('tsSpeed').textContent = (rec && rec.distM !== null && rec.distM !== undefined && dur > 0) ? (rec.distM / (dur / 1000) * 3.6).toFixed(1) + ' km/h' : '—';
+  document.getElementById('tsDelay').textContent = rec ? (rec.delaySec === null || rec.delaySec === undefined ? '—' : fmtDelayWord(rec.delaySec)) : '—';
+  el.style.display = '';
+}
+tripSubscribe();
 
 /* ===== Presence heartbeat =====
    Publish-only: this page pings a derived "-presence" topic every
