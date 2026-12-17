@@ -93,7 +93,7 @@
 </head>
 <body>
 <header>
-  <h1>&#x1F68C; St Cecilia Follower <span id="ver" style="font-size:0.6em;opacity:0.7;font-weight:normal;">v5.49</span></h1>
+  <h1>&#x1F68C; St Cecilia Follower <span id="ver" style="font-size:0.6em;opacity:0.7;font-weight:normal;">v5.50</span></h1>
   <div class="seg">
     <button id="btnAM" class="on">AM</button>
     <button id="btnPM">PM</button>
@@ -1508,21 +1508,46 @@ if (showTestsEl) {
   });
 }
 
-/* ===== Trip Summary (v5.49) =====
+/* ===== Trip Summary (v5.49; v89 app filter + stub tiers) =====
    Records written by the phones at ride end live at
    <parent>/trips/<tag>/<yyyy-mm-dd>/<rideId> = {app, route, startTs, endTs,
    distM, delaySec, alertsOn, endReason}. One SSE subscription on the trips
    node fills them in live (a record arriving is itself a closing signal);
    any viewed day also gets a one-shot fetch. The block renders the record
    verbatim with the pinned formats — identical to the phone card.
-   Selection (audited plan P9): Show tests off -> the alertsOn=true record
-   for the half; on -> the last closed segment's record. History shows the
+   Selection (audited plan P9, amended v89): records must match this app
+   (app === the FB_PATH leaf) and the route; Show tests off -> the
+   alertsOn=true record for the half; on -> the last closed segment's
+   record; then the latest Tier A (real-ride) record wins over any later
+   Tier B stub (reopen/couch test), which shows only when no Tier A
+   record exists. History shows the
    block only when a record exists; the live view also shows it (dashes)
    once the displayed trip has closed with no record — the failed-write
    edge. St Cecilia has no timetable, so delaySec is null (dash) by design. */
 var tripRecs = {};
 var tripFetched = {};
 function tripParent() { return FB_PATH.split('/').slice(0, -1).join('/'); }
+// v89 (F-A1): this follower only ever shows its own app's records. The
+// app value is the FB_PATH leaf — the same string every writer emits as
+// `app`. Strict equality: app-less records never match (all six writers
+// always emit app, so strictness hides nothing real).
+var TRIP_APP = FB_PATH.split('/').pop();
+// v89 stub tiers — THE shared tier definition (identical logic in all
+// eight implementations: both followers, both web pages, both Android
+// apps, both iOS apps). Tier A = endReason != 'slc-abandon' AND (a
+// natural ending [route-complete/got-off/skip-final/schedule-override]
+// with duration >= 60 s OR distM >= 100, OR any ending with duration
+// >= 180 s OR distM >= 250). distM null counts as 0 for tiering. A
+// Tier B record (reopen stub, couch test) never displaces a Tier A one.
+function tripTier(r) {
+  if (!r || r.endReason === 'slc-abandon') return 'B';
+  var durS = ((r.endTs || 0) - (r.startTs || 0)) / 1000;
+  var dist = (typeof r.distM === 'number') ? r.distM : 0;
+  var natural = (r.endReason === 'route-complete' || r.endReason === 'got-off' || r.endReason === 'skip-final' || r.endReason === 'schedule-override');
+  if (natural && (durS >= 60 || dist >= 100)) return 'A';
+  if (durS >= 180 || dist >= 250) return 'A';
+  return 'B';
+}
 function tripDay(tag, date) { return tripRecs[tag + '|' + date] || null; }
 function tripApplyPath(path, data) {
   var seg = (path || '/').split('/').filter(function (s) { return s.length; });
@@ -1568,11 +1593,16 @@ function tripFetchDay(tag, date) {
 function pickTripRecord(tag, date) {
   var day = tripDay(tag, date);
   if (!day) return null;
-  var list = Object.keys(day).map(function (k) { return day[k]; }).filter(function (r) { return r && r.route === route; });
+  var list = Object.keys(day).map(function (k) { return day[k]; }).filter(function (r) { return r && r.app === TRIP_APP && r.route === route; });
   if (!showTests) list = list.filter(function (r) { return r.alertsOn; });
   if (!list.length) return null;
-  list.sort(function (a, b) { return (a.endTs || 0) - (b.endTs || 0); });
-  return list[list.length - 1];
+  // v89 composition: app -> route -> alerts -> tier -> endTs. The latest
+  // Tier A record wins; only when no Tier A record exists does the latest
+  // record overall show (a lone stub still displays).
+  var tierA = list.filter(function (r) { return tripTier(r) === 'A'; });
+  var pool = tierA.length ? tierA : list;
+  pool.sort(function (a, b) { return (a.endTs || 0) - (b.endTs || 0); });
+  return pool[pool.length - 1];
 }
 function fmtTripDuration(ms) {
   var mins = Math.round(ms / 60000);
@@ -1594,11 +1624,16 @@ function renderTripSummary() {
       closed = !!(ds && (ds.done || ds.complete));
     }
   } else {
-    var bestEnd = -1;
+    var bestEnd = -1, bestTier = 'B';
     (knownDevices() || []).forEach(function (d) {
       if (!tripDay(d, date)) tripFetchDay(d, date);
       var r = pickTripRecord(d, date);
-      if (r && (r.endTs || 0) > bestEnd) { bestEnd = r.endTs || 0; rec = r; dev = d; }
+      if (r) {
+        // v89: same tier preference across devices — a Tier A record
+        // beats a later Tier B stub on another phone.
+        var t = tripTier(r);
+        if ((t === 'A' && bestTier !== 'A') || (t === bestTier && (r.endTs || 0) > bestEnd)) { bestTier = t; bestEnd = r.endTs || 0; rec = r; dev = d; }
+      }
       var dd = devDisplayState(route, d);
       if (dd && (dd.done || dd.complete)) closed = true;
     });
