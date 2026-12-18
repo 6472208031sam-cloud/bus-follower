@@ -93,7 +93,7 @@
 </head>
 <body>
 <header>
-  <h1>&#x1F68C; St Cecilia Follower <span id="ver" style="font-size:0.6em;opacity:0.7;font-weight:normal;">v5.50</span></h1>
+  <h1>&#x1F68C; St Cecilia Follower <span id="ver" style="font-size:0.6em;opacity:0.7;font-weight:normal;">v5.51</span></h1>
   <div class="seg">
     <button id="btnAM" class="on">AM</button>
     <button id="btnPM">PM</button>
@@ -1649,14 +1649,16 @@ function renderTripSummary() {
 tripSubscribe();
 
 /* ===== Presence heartbeat =====
-   Publish-only: this page pings a derived "-presence" topic every
-   60 s while visible, so the test-alerts page can show a "Watching
-   now" count. Identity = persistent UUID (localStorage) combined
-   with a fingerprint hash, per the watching-now proposal. No
-   subscription, no display, nothing on the bus channel itself. */
+   Publish-only: this page writes its watcher record to Firebase
+   (watchers/<app>/<wid>) every 60 s while visible, so the
+   test-alerts page can show a "Watching now" count. Identity =
+   persistent UUID (localStorage); the fingerprint hash rides along
+   as a display field. No subscription, no display, nothing on the
+   bus channel itself. (Transport moved from ntfy presence topics
+   to Firebase after ntfy.sh began blocking cross-site web
+   publishing, 2026-12-17.) */
 (function () {
   try {
-    var PRES_TOPIC = HARDCODED_TOPIC + '-presence';
     var HB_KEY = 'follower_heartbeat_on_stc'; // Heartbeat toggle (Maintenance section): persisted per page — the two followers share one origin, so each page needs its own key
     var heartbeatOn = true;
     try { heartbeatOn = localStorage.getItem(HB_KEY) !== '0'; } catch (e) {}
@@ -1705,9 +1707,9 @@ tripSubscribe();
       return fnv(parts.join('|'));
     }
     var FP = fingerprint();
-    /* Watcher name tag (v5.48): one shared tag per browser
-       (localStorage follower_tag_name), appended to every heartbeat
-       as -<tag>; defaults to "blank" until a name is set. */
+    /* Watcher name tag: one shared tag per browser (localStorage
+       follower_tag_name), carried as the record's tag field;
+       defaults to "blank" until a name is set. */
     var TAG_KEY = 'follower_tag_name';
     function cleanTag(s) {
       var t = String(s == null ? '' : s).replace(/[^A-Za-z0-9.-]/g, '').slice(0, 16);
@@ -1718,13 +1720,14 @@ tripSubscribe();
       try { v = localStorage.getItem(TAG_KEY); } catch (e) {}
       return cleanTag(v == null ? '' : v);
     }
-    function heartbeatBody() { return 'W1|' + wid + '|' + FP + '-' + readTag(); }
     function ping() {
       if (document.hidden) return;
       if (!heartbeatOn) return;
       try {
-        fetch('https://ntfy.sh/' + encodeURIComponent(PRES_TOPIC), { method: 'POST', body: heartbeatBody() })
-          .then(function () {}, function () {});
+        fetch(FB_BASE + '/' + tripParent() + '/watchers/' + TRIP_APP + '/' + encodeURIComponent(wid) + '.json',
+          { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ fp: FP, tag: readTag(), ts: Date.now() }) })
+          .catch(function () {});
       } catch (e) {}
     }
     var hbEl = document.getElementById('heartbeatToggle');
