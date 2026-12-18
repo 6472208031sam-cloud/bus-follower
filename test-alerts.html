@@ -60,13 +60,13 @@
 </style>
 </head>
 <body>
-<h1>Test Alerts & Phone Presence <span style="font-size:0.6em;opacity:0.7;font-weight:normal;">v2.36</span></h1>
+<h1>Test Alerts & Phone Presence <span style="font-size:0.6em;opacity:0.7;font-weight:normal;">v2.37</span></h1>
 <p style="font-size:0.85rem;opacity:0.8;margin-top:2px;">Watching now · Broadcast · Log requests · Connectivity test · Stop sends</p>
 
 <h2>Watching now</h2>
 <div class="row" style="gap:10px;">
-  <div class="watchcard"><div class="watchname">BUS <span class="cdot err" id="watchBusDot"></span></div><div class="watchnum" id="watchBus">&ndash;</div><div class="watchsub" id="watchBusSub">connecting&hellip;</div><div class="watchsub2" id="watchBusDay">&ndash;</div><div class="watchnames" id="watchBusNames"></div><div class="chanline cardchan">Channel: <code class="chanBus"></code></div></div>
-  <div class="watchcard"><div class="watchname">ST CECILIA <span class="cdot err" id="watchStcDot"></span></div><div class="watchnum" id="watchStc">&ndash;</div><div class="watchsub" id="watchStcSub">connecting&hellip;</div><div class="watchsub2" id="watchStcDay">&ndash;</div><div class="watchnames" id="watchStcNames"></div><div class="chanline cardchan">Channel: <code class="chanStc"></code></div></div>
+  <div class="watchcard"><div class="watchname">BUS <span class="cdot err" id="watchBusDot"></span></div><div class="watchnum" id="watchBus">&ndash;</div><div class="watchsub" id="watchBusSub">connecting&hellip;</div><div class="watchsub2" id="watchBusDay">&ndash;</div><div class="watchnames" id="watchBusNames"></div></div>
+  <div class="watchcard"><div class="watchname">ST CECILIA <span class="cdot err" id="watchStcDot"></span></div><div class="watchnum" id="watchStc">&ndash;</div><div class="watchsub" id="watchStcSub">connecting&hellip;</div><div class="watchsub2" id="watchStcDay">&ndash;</div><div class="watchnames" id="watchStcNames"></div></div>
 </div>
 <p style="font-size:0.85rem;opacity:0.8;">Approximate &mdash; counts open follower pages by anonymous device ID (stored ID + fingerprint). Includes any follower page you have open yourself. Parents see nothing; the follower pages show no count.</p>
 <p style="font-size:0.85rem;opacity:0.8;">Wondering which of your browsers is a watcher? Open the <a href="fp-check.html">Watcher Check</a> page in that browser &mdash; it shows the browser's watcher ID, fingerprint, and everything else a page can see about it.</p>
@@ -403,32 +403,25 @@ function clearChannel() {
     });
 }
 
-/* ===== Watching now (v2.13): follower presence counts =====
-   Followers ping W1|<uuid>|<fpHash> every 60 s (visible only) to
-   TOPIC + '-presence' / ST_TOPIC + '-presence'. This page only
-   listens: seed the last ~4 min by poll, subscribe live, and count
-   composite IDs heard within 3 min — aged by each message's own
-   ntfy timestamp, never by receipt time. This page never pings.
-   v2.22: watcher names may contain periods too (follower
-   cleanTag and the suffix pattern below both allow [A-Za-z0-9.-]).
-   v2.21: channel moved from the page top into each section
-   (chips filled from TOPIC / ST_TOPIC; the StC AM line's retyped
-   copy is gone).
-   v2.20: per-card connection dot (green/red, the WATCH.up state)
-   + the names list becomes the day's history (daily records with
-   label + last-heard; live rows highlighted from the seen map).
-   v2.19: heartbeat name tags — the pattern learns the optional
-   -<tag> suffix; seen values become {t, label} with a timestamp
-   guard, and each card lists watcher names under the daily line.
-   v2.18: Daily Unique Watchers — per app, distinct composite IDs
-   heard on the current America/Toronto day. Derived per load from
-   a midnight seed plus live heartbeats; nothing is stored between
-   loads (Domi's pick, 2026-11-05). The daily sets are separate
-   from the 3-min `seen` maps, so watchPurge never evicts them. */
+var LR_FB_BASE = 'https://bus-live-tracker-db0e1-default-rtdb.firebaseio.com';
+var LR_PARENT = 'pos-4688de3309369eb335b245d1';
+/* ===== Watching now (v2.37): follower presence counts =====
+   Followers write watchers/<app>/<wid> = {fp, tag, ts} to Firebase
+   every 60 s (visible only). This page only listens: one RTDB SSE
+   per app, and the opening snapshot is the seed (no separate
+   fetch). Identity = wid; fp is a display field. "Watching now" =
+   effective ts within 180 s; "unique today" = effective ts since
+   Toronto midnight, recomputed every render (nothing stored
+   between loads). Effective ts clamps the writer clock against
+   SSE receipt time (watchEffTs). This page never writes watcher
+   records. (Transport moved from ntfy presence topics to Firebase
+   after ntfy.sh began blocking cross-site web publishing,
+   2026-12-17. Earlier: v2.13 counts, v2.18 daily unique, v2.19
+   name tags, v2.20 per-card dot + day history list, v2.22 periods
+   in names.) */
 var WATCH = {
-  bus: { topic: TOPIC + '-presence', seen: {}, daily: {}, up: false },
-  stc: { topic: ST_TOPIC + '-presence', seen: {}, daily: {}, up: false },
-  dayKey: '', dayStartMs: 0
+  bus: { recs: {}, up: false, seedRx: 0 },
+  stc: { recs: {}, up: false, seedRx: 0 }
 };
 var _torFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Toronto', year: 'numeric', month: '2-digit', day: '2-digit' });
 var _torFmtFull = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Toronto', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
@@ -457,74 +450,98 @@ function torontoMidnightMs(ms) {
   if (off2 !== off1) mid = utcGuess - off2;
   return mid;
 }
-function watchRecord(which, body, timeMs) {
-  var m = /^W1\|([^|]+)\|([0-9a-f]+)(?:-([A-Za-z0-9.-]{1,16}))?$/.exec(String(body || '').trim());
-  if (!m) return false;
-  var wid = m[1] + '|' + m[2];
-  var cur = WATCH[which].seen[wid];
-  if (!cur || timeMs >= cur.t) {
-    WATCH[which].seen[wid] = { t: timeMs, label: (m[3] === undefined ? null : m[3]) };
-  }
-  if (WATCH.dayKey && timeMs >= WATCH.dayStartMs && torontoDayKey(timeMs) === WATCH.dayKey) {
-    var dcur = WATCH[which].daily[wid];
-    if (!dcur || timeMs >= dcur.last) {
-      WATCH[which].daily[wid] = { label: (m[3] === undefined ? null : m[3]), last: timeMs };
-    }
-  }
-  return true;
+function watchValidRec(d) {
+  if (!d || typeof d !== 'object') return null;
+  var ts = d.ts;
+  if (typeof ts !== 'number' || !isFinite(ts) || ts <= 0) return null;
+  var fp = (typeof d.fp === 'string') ? d.fp : '';
+  var tag = (typeof d.tag === 'string' && /^[A-Za-z0-9.-]{1,16}$/.test(d.tag)) ? d.tag : null;
+  return { fp: fp, tag: tag, ts: ts };
 }
-function watchDaySync() {
-  var now = Date.now();
-  var key = torontoDayKey(now);
-  if (WATCH.dayKey === key) return;
-  WATCH.dayKey = key;
-  WATCH.dayStartMs = torontoMidnightMs(now);
-  WATCH.bus.daily = {};
-  WATCH.stc.daily = {};
-  watchDailySeed('bus');
-  watchDailySeed('stc');
-}
-function watchDailySeed(which) {
+function watchSetRec(which, wid, d, rx) {
   var w = WATCH[which];
-  var since = Math.floor(WATCH.dayStartMs / 1000);
-  fetch('https://ntfy.sh/' + encodeURIComponent(w.topic) + '/json?poll=1&since=' + since)
-    .then(function (r) { return r.text(); })
-    .then(function (txt) {
-      String(txt).split('\n').forEach(function (line) {
-        if (!line.trim()) return;
-        try { var o = JSON.parse(line); if (o.event === 'message') watchRecord(which, o.message, (o.time || 0) * 1000); } catch (e) {}
-      });
-      watchRender();
-    })
-    .catch(function () {});
+  if (d === null || d === undefined) { delete w.recs[wid]; return; }
+  var rec = watchValidRec(d);
+  if (!rec) return;
+  var cur = w.recs[wid];
+  if (cur && rec.ts < cur.ts) return; // monotonic guard: an older write never regresses the record
+  rec.rx = rx;
+  w.recs[wid] = rec;
 }
-function watchPurge(nowMs) {
-  ['bus', 'stc'].forEach(function (k) {
-    var seen = WATCH[k].seen;
-    Object.keys(seen).forEach(function (id) { if (nowMs - seen[id].t > 180000) delete seen[id]; });
-  });
+function watchMergeRec(which, wid, d, rx) {
+  var w = WATCH[which];
+  if (d === null || d === undefined) { delete w.recs[wid]; return; }
+  if (typeof d !== 'object') return;
+  var cur = w.recs[wid] || { fp: '', tag: null, ts: 0 };
+  var merged = { fp: cur.fp, tag: cur.tag, ts: cur.ts };
+  if (typeof d.fp === 'string') merged.fp = d.fp;
+  if (typeof d.tag === 'string') merged.tag = /^[A-Za-z0-9.-]{1,16}$/.test(d.tag) ? d.tag : null;
+  if (typeof d.ts === 'number' && isFinite(d.ts) && d.ts > merged.ts) merged.ts = d.ts;
+  var rec = watchValidRec(merged);
+  if (!rec) return;
+  rec.rx = rx;
+  w.recs[wid] = rec;
 }
-function watchCount(which) { return Object.keys(WATCH[which].seen).length; }
+function watchApply(which, kind, path, data) {
+  var w = WATCH[which];
+  var now = Date.now();
+  var segs = String(path || '/').split('/').filter(function (s) { return s !== ''; });
+  if (segs.length === 0) {
+    if (kind === 'put') {
+      w.recs = {}; w.seedRx = now;
+      if (data && typeof data === 'object') {
+        Object.keys(data).forEach(function (wid) { watchSetRec(which, wid, data[wid], null); });
+      }
+    } else if (data && typeof data === 'object') {
+      Object.keys(data).forEach(function (wid) { watchMergeRec(which, wid, data[wid], now); });
+    }
+    return;
+  }
+  var wid = segs[0];
+  if (segs.length === 1) {
+    if (kind === 'put') watchSetRec(which, wid, data, now);
+    else watchMergeRec(which, wid, data, now);
+    return;
+  }
+  var one = {}; one[segs[1]] = data;
+  watchMergeRec(which, wid, one, now);
+}
+/* Effective ts: the writer's clock, clamped against receipt time.
+   A slow writer clock (ts behind receipt) still shows live; a fast
+   clock cannot linger past the window or bucket into tomorrow.
+   Snapshot-only records clamp against the snapshot's receipt. */
+function watchEffTs(which, rec, now) {
+  var eff = rec.ts;
+  if (rec.rx !== null && rec.rx !== undefined) {
+    if (rec.ts < rec.rx - 5000) eff = rec.rx;
+    else if (rec.ts > now) eff = rec.rx;
+  } else if (rec.ts > WATCH[which].seedRx) {
+    eff = WATCH[which].seedRx;
+  }
+  return eff;
+}
 function watchAgo(nowMs, t) {
   var s = Math.max(0, Math.round((nowMs - t) / 1000));
   if (s < 60) return 'heard ' + s + ' s ago';
   return 'heard ' + Math.floor(s / 60) + ' min ago';
 }
-/* Names list (v2.20): the day's history — one row per watcher in
-   this card's daily map (so rows always match the unique-today
-   count), newest last-heard first. A watcher still inside the
-   3-min seen map is LIVE: green dot, "heard Xs ago". The rest are
-   history: dimmed, "last heard" Toronto clock time. No suffix (old
-   version) -> "unnamed"; duplicates across the WHOLE day list
-   (case-insensitive, per card) and old-version rows carry the
-   fingerprint tail. */
-function watchNamesRender(which, el) {
-  var daily = WATCH[which].daily, seen = WATCH[which].seen, now = Date.now();
-  var rows = Object.keys(daily).map(function (id) {
-    var rec = daily[id], live = !!seen[id];
-    return { last: rec.last, label: rec.label, base: rec.label === null ? 'unnamed' : rec.label,
-             tail: ' \u00B7\u00B7\u00B7' + id.split('|')[1].slice(-4), old: rec.label === null,
-             live: live, seenT: live ? seen[id].t : 0 };
+/* Names list: the day's history — one row per watcher whose
+   effective ts falls today (so rows always match the unique-today
+   count), newest last-heard first. A watcher inside the 3-min
+   window is LIVE: green dot, "heard Xs ago". The rest are history:
+   dimmed, "last heard" Toronto clock time. No tag -> "unnamed";
+   duplicates across the WHOLE day list (case-insensitive, per
+   card) and unnamed rows carry the fingerprint tail. */
+function watchNamesRender(which, el, now, midMs) {
+  var w = WATCH[which];
+  var rows = [];
+  Object.keys(w.recs).forEach(function (wid) {
+    var rec = w.recs[wid];
+    var eff = watchEffTs(which, rec, now);
+    if (eff < midMs) return;
+    rows.push({ last: eff, label: rec.tag, base: rec.tag === null ? 'unnamed' : rec.tag,
+                tail: ' \u00B7\u00B7\u00B7' + String(rec.fp || '').slice(-4), old: rec.tag === null,
+                live: (now - eff) <= 180000 });
   });
   rows.sort(function (a, b) { return b.last - a.last; });
   var counts = {};
@@ -543,54 +560,51 @@ function watchNamesRender(which, el) {
     }
     who.appendChild(name);
     var ago = document.createElement('span'); ago.className = 'wago';
-    ago.textContent = r.live ? watchAgo(now, r.seenT) : 'last heard ' + _torTimeFmt.format(new Date(r.last));
+    ago.textContent = r.live ? watchAgo(now, r.last) : 'last heard ' + _torTimeFmt.format(new Date(r.last));
     row.appendChild(who); row.appendChild(ago);
     el.appendChild(row);
   });
 }
 function watchRender() {
-  watchDaySync();
-  watchPurge(Date.now());
+  var now = Date.now();
+  var midMs = torontoMidnightMs(now);
   [['bus', 'watchBus', 'watchBusSub', 'watchBusDay', 'watchBusNames', 'watchBusDot'], ['stc', 'watchStc', 'watchStcSub', 'watchStcDay', 'watchStcNames', 'watchStcDot']].forEach(function (t) {
     var numEl = document.getElementById(t[1]), subEl = document.getElementById(t[2]), dayEl = document.getElementById(t[3]), namesEl = document.getElementById(t[4]), dotEl = document.getElementById(t[5]);
     if (!numEl || !subEl || !dayEl || !namesEl || !dotEl) return;
     dotEl.className = 'cdot ' + (WATCH[t[0]].up ? 'ok' : 'err');
-    if (!WATCH[t[0]].up) { numEl.textContent = '–'; subEl.textContent = 'unavailable'; dayEl.textContent = '–'; namesEl.textContent = ''; namesEl.style.display = 'none'; }
+    if (!WATCH[t[0]].up) { numEl.textContent = '\u2013'; subEl.textContent = 'unavailable'; dayEl.textContent = '\u2013'; namesEl.textContent = ''; namesEl.style.display = 'none'; }
     else {
-      numEl.textContent = String(watchCount(t[0]));
-      subEl.textContent = 'watching · heard in the last 3 min';
-      dayEl.textContent = String(Object.keys(WATCH[t[0]].daily).length) + ' unique today';
+      var live = 0, daily = 0;
+      Object.keys(WATCH[t[0]].recs).forEach(function (wid) {
+        var eff = watchEffTs(t[0], WATCH[t[0]].recs[wid], now);
+        if (eff >= midMs) daily++;
+        if (now - eff <= 180000) live++;
+      });
+      numEl.textContent = String(live);
+      subEl.textContent = 'watching \u00B7 heard in the last 3 min';
+      dayEl.textContent = String(daily) + ' unique today';
       namesEl.style.display = '';
-      watchNamesRender(t[0], namesEl);
+      watchNamesRender(t[0], namesEl, now, midMs);
     }
   });
 }
-function watchSeed(which) {
-  var w = WATCH[which];
-  var since = Math.floor(Date.now() / 1000) - 240;
-  fetch('https://ntfy.sh/' + encodeURIComponent(w.topic) + '/json?poll=1&since=' + since)
-    .then(function (r) { return r.text(); })
-    .then(function (txt) {
-      String(txt).split('\n').forEach(function (line) {
-        if (!line.trim()) return;
-        try { var o = JSON.parse(line); if (o.event === 'message') watchRecord(which, o.message, (o.time || 0) * 1000); } catch (e) {}
-      });
-      watchRender();
-    })
-    .catch(function () {});
-}
 function watchSubscribe(which) {
   var w = WATCH[which];
-  var es = new EventSource('https://ntfy.sh/' + encodeURIComponent(w.topic) + '/sse');
+  var es = new EventSource(LR_FB_BASE + '/' + LR_PARENT + '/watchers/' + which + '.json');
   es.onopen = function () { w.up = true; watchRender(); };
   es.onerror = function () { w.up = false; watchRender(); };
-  es.onmessage = function (ev) {
-    try { var o = JSON.parse(ev.data); if (o.event === 'message') { watchRecord(which, o.message, (o.time || 0) * 1000); watchRender(); } } catch (e) {}
-  };
+  function onEv(kind) {
+    return function (ev) {
+      try {
+        var o = JSON.parse(ev.data);
+        watchApply(which, kind, o.path, o.data);
+        watchRender();
+      } catch (e) {}
+    };
+  }
+  es.addEventListener('put', onEv('put'));
+  es.addEventListener('patch', onEv('patch'));
 }
-try { watchDaySync(); } catch (e) {}
-try { watchSeed('bus'); } catch (e) {}
-try { watchSeed('stc'); } catch (e) {}
 try { watchSubscribe('bus'); } catch (e) {}
 try { watchSubscribe('stc'); } catch (e) {}
 
@@ -605,8 +619,6 @@ try { watchSubscribe('stc'); } catch (e) {}
    panel clears a settled record once it has rendered the ack. Locate
    answers land at locate/<tag> ({lat, lng, acc, ts, reqAt}), a
    panel-only record, never published to the followers. ===== */
-var LR_FB_BASE = 'https://bus-live-tracker-db0e1-default-rtdb.firebaseio.com';
-var LR_PARENT = 'pos-4688de3309369eb335b245d1';
 function lrEsc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function lrDateTime(ms) {
   if (!ms) return 'never';
